@@ -1,7 +1,7 @@
 import React from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Volume2, VolumeX, Square, Loader2 } from 'lucide-react';
+import { Volume2, VolumeX, Square, Loader2, Zap } from 'lucide-react';
 
 /**
  * Formats a Date object into a human-readable time string (e.g. "2:34 PM").
@@ -120,6 +120,20 @@ function SaulBubble({ message, onSpeak, isSpeakingThis, isLoadingThis }) {
                   </>
                 )}
               </button>
+
+              {message.cached && (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
+                  title={
+                    message.cacheScore
+                      ? `Served from semantic cache (${Math.round(message.cacheScore * 100)}% match)`
+                      : 'Served from semantic cache'
+                  }
+                >
+                  <Zap className="w-3 h-3" />
+                  <span>Instant Cache</span>
+                </span>
+              )}
             </div>
           )}
         </div>

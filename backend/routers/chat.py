@@ -132,3 +132,27 @@ async def health(
         vector_db_status=vector_db_status,
         document_count=doc_count,
     )
+
+
+@router.get(
+    "/cache/stats",
+    summary="Inspect semantic cache statistics",
+)
+async def cache_stats(request: Request) -> dict:
+    """Return hit/miss metrics and stored vector counts for the semantic cache."""
+    semantic_cache = getattr(request.app.state, "semantic_cache", None)
+    if semantic_cache is None:
+        return {"enabled": False}
+    return semantic_cache.get_stats()
+
+
+@router.delete(
+    "/cache",
+    summary="Clear all semantic cache entries",
+)
+async def clear_cache(request: Request) -> dict[str, str]:
+    """Invalidate both L1 memory and L2 Pinecone semantic cache entries."""
+    semantic_cache = getattr(request.app.state, "semantic_cache", None)
+    if semantic_cache is not None:
+        semantic_cache.clear()
+    return {"message": "Semantic cache cleared."}

@@ -127,6 +127,10 @@ class VectorStoreService:
     # Read operations
     # ------------------------------------------------------------------
 
+    def embed_query(self, query: str) -> list[float]:
+        """Compute the embedding vector for a query string."""
+        return self._embeddings.embed_query(query)
+
     def similarity_search(
         self, query: str, k: Optional[int] = None
     ) -> list[tuple[Document, float]]:
@@ -138,6 +142,30 @@ class VectorStoreService:
             return [res for res in results if res[0].metadata.get("source") != "TRACKER"]
         except Exception as exc:
             logger.error("Similarity search failed: %s", exc)
+            return []
+
+    def similarity_search_by_vector(
+        self, embedding: list[float], k: Optional[int] = None
+    ) -> list[tuple[Document, float]]:
+        """Run a similarity search using a pre-computed embedding vector."""
+        k = k or settings.MAX_RETRIEVAL_DOCS
+        try:
+            resp = self._index.query(
+                vector=embedding,
+                top_k=k,
+                include_metadata=True,
+            )
+            results: list[tuple[Document, float]] = []
+            for match in getattr(resp, "matches", []):
+                meta = dict(getattr(match, "metadata", {}) or {})
+                if meta.get("source") == "TRACKER":
+                    continue
+                text = meta.pop("text", "")
+                score = float(getattr(match, "score", 0.0))
+                results.append((Document(page_content=text, metadata=meta), score))
+            return results
+        except Exception as exc:
+            logger.error("Vector similarity search failed: %s", exc)
             return []
 
     def get_document_count(self) -> int:

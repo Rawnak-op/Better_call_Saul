@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from config import settings
 from models.schemas import ChatMessage, ChatResponse, SourceDocument
+from services.semantic_cache import SemanticCacheService
 from services.vector_store import VectorStoreService
 
 logger = logging.getLogger(__name__)
@@ -80,17 +81,23 @@ STRICT DOMAIN BOUNDARY & OFF-TOPIC REFUSAL:
 class RAGService:
     """Retrieval-Augmented Generation pipeline for legal Q&A."""
 
-    def __init__(self, vector_store: VectorStoreService) -> None:
+    def __init__(
+        self,
+        vector_store: VectorStoreService,
+        semantic_cache: Optional[SemanticCacheService] = None,
+    ) -> None:
         self._vector_store = vector_store
+        self._semantic_cache = semantic_cache
         self._llm = ChatOpenAI(
             model=settings.OPENAI_MODEL,
             temperature=0.5,
             openai_api_key=settings.OPENAI_API_KEY,
         )
         logger.info(
-            "RAGService initialised — model=%s, max_docs=%d",
+            "RAGService initialised — model=%s, max_docs=%d, semantic_cache=%s",
             settings.OPENAI_MODEL,
             settings.MAX_RETRIEVAL_DOCS,
+            bool(semantic_cache and settings.SEMANTIC_CACHE_ENABLED),
         )
 
     # ------------------------------------------------------------------
@@ -122,9 +129,31 @@ class RAGService:
                 session_id=session_id,
             )
 
-        # 2. Check conversation history depth
+        # 2. Check conversation history depth & multimodal attachments
         user_messages = [m for m in messages if m.role == "user" and m.content]
         is_follow_up = len(user_messages) > 1
+        has_images = any(m.image for m in messages)
+
+        # Semantic cache is only used for standalone text queries (turn 1 without images)
+        # so multi-turn follow-ups and evidence photo inspections always remain case-specific.
+        can_use_cache = (
+            settings.SEMANTIC_CACHE_ENABLED
+            and self._semantic_cache is not None
+            and not is_follow_up
+            and not has_images
+        )
+
+        query_embedding: Optional[list[float]] = None
+        if can_use_cache:
+            cache_hit, query_embedding = self._semantic_cache.lookup(user_message)
+            if cache_hit is not None:
+                return ChatResponse(
+                    answer=cache_hit["answer"],
+                    sources=cache_hit["sources"],
+                    session_id=session_id,
+                    cached=True,
+                    cache_score=cache_hit["cache_score"],
+                )
 
         # Formulate search query for retrieval:
         # In multi-turn consultations, combine the recent user context so short follow-ups
@@ -135,10 +164,15 @@ class RAGService:
         else:
             search_query = user_message
 
-        # 3. Similarity search
-        retrieved = self._vector_store.similarity_search(
-            query=search_query, k=settings.MAX_RETRIEVAL_DOCS
-        )
+        # 3. Similarity search (reuse cached-lookup embedding if available to save an API call)
+        if query_embedding is not None and not is_follow_up:
+            retrieved = self._vector_store.similarity_search_by_vector(
+                embedding=query_embedding, k=settings.MAX_RETRIEVAL_DOCS
+            )
+        else:
+            retrieved = self._vector_store.similarity_search(
+                query=search_query, k=settings.MAX_RETRIEVAL_DOCS
+            )
 
         # 3b. Cosine Similarity Threshold Check
         valid_chunks = [item for item in retrieved if item[1] >= settings.SIMILARITY_THRESHOLD]
@@ -208,10 +242,20 @@ class RAGService:
             logger.error("LLM call failed: %s", exc)
             raise RuntimeError(f"LLM call failed: {exc}") from exc
 
+        # 7. Store standalone legal responses in semantic cache
+        if can_use_cache and valid_chunks:
+            self._semantic_cache.store(
+                query=user_message,
+                answer=answer,
+                sources=source_documents,
+                embedding=query_embedding,
+            )
+
         return ChatResponse(
             answer=answer,
             sources=source_documents,
             session_id=session_id,
+            cached=False,
         )
 
     # ------------------------------------------------------------------

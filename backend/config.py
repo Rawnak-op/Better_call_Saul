@@ -36,6 +36,13 @@ class Settings(BaseSettings):
     MAX_RETRIEVAL_DOCS: int = 5
     SIMILARITY_THRESHOLD: float = 0.65
 
+    # --- Semantic Cache ---
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_NAMESPACE: str = "semantic-cache"
+    SEMANTIC_CACHE_THRESHOLD: float = 0.90
+    SEMANTIC_CACHE_TTL_SECONDS: int = 604800  # 7 days
+    SEMANTIC_CACHE_MAX_MEMORY_ITEMS: int = 256
+
     # --- CORS ---
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:5173"]
 

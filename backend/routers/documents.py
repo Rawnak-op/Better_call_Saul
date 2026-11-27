@@ -45,6 +45,7 @@ def get_document_processor(request: Request) -> DocumentProcessor:
     summary="Upload and ingest a legal document (PDF, DOCX, TXT, HTML)",
 )
 async def upload_document(
+    request: Request,
     file: UploadFile = File(..., description="Document file to upload and index"),
     vector_store: VectorStoreService = Depends(get_vector_store),
     processor: DocumentProcessor = Depends(get_document_processor),
@@ -102,6 +103,10 @@ async def upload_document(
             detail=f"Failed to index document: {exc}",
         ) from exc
 
+    semantic_cache = getattr(request.app.state, "semantic_cache", None)
+    if semantic_cache is not None:
+        semantic_cache.clear()
+
     return DocumentUploadResponse(
         filename=filename,
         status="success",
@@ -155,6 +160,7 @@ async def list_documents(
     status_code=status.HTTP_200_OK,
 )
 async def delete_document(
+    request: Request,
     filename: str,
     vector_store: VectorStoreService = Depends(get_vector_store),
 ) -> dict[str, str]:
@@ -174,5 +180,9 @@ async def delete_document(
         logger.info("Deleted file from disk: %s", file_path)
     except Exception as exc:
         logger.warning("Could not delete file from disk: %s — %s", file_path, exc)
+
+    semantic_cache = getattr(request.app.state, "semantic_cache", None)
+    if semantic_cache is not None:
+        semantic_cache.clear()
 
     return {"message": f"Document '{filename}' successfully removed."}

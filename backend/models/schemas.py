@@ -46,6 +46,8 @@ class ChatResponse(BaseModel):
         default_factory=list, description="Documents used to construct the answer"
     )
     session_id: str = Field(..., description="Session identifier (echoed or newly generated)")
+    cached: bool = Field(default=False, description="Whether the response was served from semantic cache")
+    cache_score: Optional[float] = Field(default=None, description="Semantic similarity score of the cache hit (0-1)")
 
 
 class TTSRequest(BaseModel):

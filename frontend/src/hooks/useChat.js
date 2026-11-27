@@ -166,6 +166,8 @@ export function useChat() {
           role: 'assistant',
           content: data.answer || data.content || 'I could not generate a response.',
           sources: data.sources || [],
+          cached: Boolean(data.cached),
+          cacheScore: data.cache_score ?? null,
           timestamp: new Date(),
           error: false,
         };
