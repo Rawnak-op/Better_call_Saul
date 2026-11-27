@@ -4,6 +4,7 @@ Orchestrates retrieval from ChromaDB and generation via OpenAI ChatGPT.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Optional
@@ -145,7 +146,9 @@ class RAGService:
 
         query_embedding: Optional[list[float]] = None
         if can_use_cache:
-            cache_hit, query_embedding = self._semantic_cache.lookup(user_message)
+            cache_hit, query_embedding = await asyncio.to_thread(
+                self._semantic_cache.lookup, user_message
+            )
             if cache_hit is not None:
                 return ChatResponse(
                     answer=cache_hit["answer"],
@@ -166,12 +169,16 @@ class RAGService:
 
         # 3. Similarity search (reuse cached-lookup embedding if available to save an API call)
         if query_embedding is not None and not is_follow_up:
-            retrieved = self._vector_store.similarity_search_by_vector(
-                embedding=query_embedding, k=settings.MAX_RETRIEVAL_DOCS
+            retrieved = await asyncio.to_thread(
+                self._vector_store.similarity_search_by_vector,
+                query_embedding,
+                settings.MAX_RETRIEVAL_DOCS,
             )
         else:
-            retrieved = self._vector_store.similarity_search(
-                query=search_query, k=settings.MAX_RETRIEVAL_DOCS
+            retrieved = await asyncio.to_thread(
+                self._vector_store.similarity_search,
+                search_query,
+                settings.MAX_RETRIEVAL_DOCS,
             )
 
         # 3b. Cosine Similarity Threshold Check
@@ -244,11 +251,12 @@ class RAGService:
 
         # 7. Store standalone legal responses in semantic cache
         if can_use_cache and valid_chunks:
-            self._semantic_cache.store(
-                query=user_message,
-                answer=answer,
-                sources=source_documents,
-                embedding=query_embedding,
+            await asyncio.to_thread(
+                self._semantic_cache.store,
+                user_message,
+                answer,
+                source_documents,
+                query_embedding,
             )
 
         return ChatResponse(

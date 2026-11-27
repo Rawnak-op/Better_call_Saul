@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from models.schemas import ChatRequest, ChatResponse, HealthResponse, TTSRequest
+from security import require_admin
 from services.rag_service import RAGService
 from services.tts_service import TTSService
 from services.vector_store import VectorStoreService
@@ -149,6 +150,7 @@ async def cache_stats(request: Request) -> dict:
 @router.delete(
     "/cache",
     summary="Clear all semantic cache entries",
+    dependencies=[Depends(require_admin)],
 )
 async def clear_cache(request: Request) -> dict[str, str]:
     """Invalidate both L1 memory and L2 Pinecone semantic cache entries."""

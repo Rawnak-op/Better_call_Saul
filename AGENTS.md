@@ -10,11 +10,13 @@ Guidance for AI coding agents working in the **Better Call Saul** repository.
 
 ## Repository Layout
 - `backend/` — FastAPI backend (Python 3.11)
-  - `main.py` — App factory and `lifespan` initializing shared services on `app.state`
+  - `main.py` — App factory, security/rate-limit middleware, and `lifespan` initializing shared services on `app.state`
   - `config.py` — `pydantic-settings` configuration (`Settings`)
+  - `security.py` — `require_admin` dependency (fail-closed in production) and per-IP sliding-window rate limiter
   - `models/schemas.py` — Pydantic request/response schemas (`ChatRequest`, `ChatResponse`, `TTSRequest`, etc.)
   - `routers/chat.py` — `/api/chat`, `/api/tts`, `/api/health`, `/api/cache/stats`, `/api/cache`
-  - `routers/documents.py` — `/api/documents` upload, list, and delete endpoints
+  - `routers/documents.py` — `/api/documents` upload, list, and delete endpoints (admin-protected mutations)
+  - `tests/test_production.py` — Unit & FastAPI integration tests (`python3 -m unittest discover -s backend/tests -v`)
   - `services/rag_service.py` — Core RAG pipeline, `SAUL_SYSTEM_PROMPT`, multi-turn handling
   - `services/vector_store.py` — Pinecone vector store wrapper (`OpenAIEmbeddings` `text-embedding-3-small`)
   - `services/semantic_cache.py` — Two-tier semantic cache (L1 in-memory LRU + L2 Pinecone `semantic-cache` namespace)
@@ -59,6 +61,10 @@ Guidance for AI coding agents working in the **Better Call Saul** repository.
    - Preserve the footer attribution (`© 2026 Rawnak Yadav` / dynamic year).
 
 ## Commands & Verification
+- **Backend unit & integration tests:**
+  ```bash
+  python3 -m unittest discover -s backend/tests -v
+  ```
 - **Frontend production build (run after any frontend change):**
   ```bash
   npm --prefix frontend run build

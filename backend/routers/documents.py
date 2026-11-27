@@ -1,6 +1,7 @@
 """Documents router — upload, list, and delete legal documents."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -15,6 +16,7 @@ from models.schemas import (
     DocumentListResponse,
     DocumentUploadResponse,
 )
+from security import require_admin
 from services.document_processor import SUPPORTED_EXTENSIONS, DocumentProcessor
 from services.vector_store import VectorStoreService
 
@@ -43,6 +45,7 @@ def get_document_processor(request: Request) -> DocumentProcessor:
     response_model=DocumentUploadResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Upload and ingest a legal document (PDF, DOCX, TXT, HTML)",
+    dependencies=[Depends(require_admin)],
 )
 async def upload_document(
     request: Request,
@@ -50,9 +53,15 @@ async def upload_document(
     vector_store: VectorStoreService = Depends(get_vector_store),
     processor: DocumentProcessor = Depends(get_document_processor),
 ) -> DocumentUploadResponse:
-    """Persist a file to disk, parse it, chunk it, and add it to ChromaDB."""
-    # --- Validate extension ---
-    filename = file.filename or "unknown"
+    """Persist a file to disk, parse it, chunk it, and add it to Pinecone."""
+    # --- Sanitize filename & validate extension ---
+    raw_name = file.filename or "unknown"
+    filename = Path(raw_name).name
+    if not filename or filename in (".", ".."):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename.",
+        )
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
@@ -63,16 +72,29 @@ async def upload_document(
             ),
         )
 
-    # --- Save file ---
+    # --- Save file with size guard ---
     docs_dir = Path(settings.DOCUMENTS_DIR)
     docs_dir.mkdir(parents=True, exist_ok=True)
     dest_path = docs_dir / filename
+    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
     try:
+        total_written = 0
         with dest_path.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        logger.info("Saved uploaded file: %s", dest_path)
+            while chunk := await file.read(1024 * 1024):
+                total_written += len(chunk)
+                if total_written > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+                    )
+                buffer.write(chunk)
+        logger.info("Saved uploaded file: %s (%d bytes)", dest_path, total_written)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
     except Exception as exc:
+        dest_path.unlink(missing_ok=True)
         logger.error("Failed to save file '%s': %s", filename, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -81,10 +103,10 @@ async def upload_document(
     finally:
         await file.close()
 
-    # --- Parse + chunk ---
+    # --- Parse + chunk (offloaded from event loop) ---
     try:
-        raw_docs = processor.process_file(dest_path)
-        chunks = processor.split_documents(raw_docs)
+        raw_docs = await asyncio.to_thread(processor.process_file, dest_path)
+        chunks = await asyncio.to_thread(processor.split_documents, raw_docs)
     except (ValueError, RuntimeError) as exc:
         dest_path.unlink(missing_ok=True)
         raise HTTPException(
@@ -92,9 +114,9 @@ async def upload_document(
             detail=str(exc),
         ) from exc
 
-    # --- Add to vector store ---
+    # --- Add to vector store (offloaded from event loop) ---
     try:
-        chunks_added = vector_store.add_documents(chunks, source_name=filename)
+        chunks_added = await asyncio.to_thread(vector_store.add_documents, chunks, filename)
     except Exception as exc:
         dest_path.unlink(missing_ok=True)
         logger.error("Vector store ingestion failed for '%s': %s", filename, exc)
@@ -158,23 +180,31 @@ async def list_documents(
     "/{filename}",
     summary="Remove a document from the vector store and disk",
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_admin)],
 )
 async def delete_document(
     request: Request,
     filename: str,
     vector_store: VectorStoreService = Depends(get_vector_store),
 ) -> dict[str, str]:
-    """Delete all chunks for *filename* from ChromaDB and remove the file from disk."""
-    # Remove from vector store
-    deleted = vector_store.delete_document(filename)
+    """Delete all chunks for *filename* from Pinecone and remove the file from disk."""
+    safe_name = Path(filename).name
+    if not safe_name or safe_name != filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename.",
+        )
+
+    # Remove from vector store (offloaded from event loop)
+    deleted = await asyncio.to_thread(vector_store.delete_document, safe_name)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Document '{filename}' not found in the knowledge base.",
+            detail=f"Document '{safe_name}' not found in the knowledge base.",
         )
 
     # Remove from disk (best-effort; don't fail if already gone)
-    file_path = Path(settings.DOCUMENTS_DIR) / filename
+    file_path = Path(settings.DOCUMENTS_DIR) / safe_name
     try:
         file_path.unlink(missing_ok=True)
         logger.info("Deleted file from disk: %s", file_path)
@@ -183,6 +213,6 @@ async def delete_document(
 
     semantic_cache = getattr(request.app.state, "semantic_cache", None)
     if semantic_cache is not None:
-        semantic_cache.clear()
+        await asyncio.to_thread(semantic_cache.clear)
 
-    return {"message": f"Document '{filename}' successfully removed."}
+    return {"message": f"Document '{safe_name}' successfully removed."}

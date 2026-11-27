@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from config import settings
 from routers import chat, documents
+from security import security_and_rate_limit_middleware
 from services.document_processor import DocumentProcessor
 from services.rag_service import RAGService
 from services.semantic_cache import SemanticCacheService
@@ -79,13 +80,16 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
+# Security headers + per-IP rate limiting
+app.middleware("http")(security_and_rate_limit_middleware)
+
 # CORS — allow the React dev servers (and any origins from config)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Key"],
 )
 
 # Routers

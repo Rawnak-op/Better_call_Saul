@@ -51,9 +51,18 @@ class Settings(BaseSettings):
     PINECONE_INDEX_NAME: str = "saul-legal-index"
     DOCUMENTS_DIR: str = str(BASE_DIR / "data" / "documents")
 
+    # --- App / Security ---
+    ENVIRONMENT: str = "production"  # "development" or "production"
+    ADMIN_API_KEY: str = ""
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_CHAT_PER_MINUTE: int = 20
+    RATE_LIMIT_TTS_PER_MINUTE: int = 20
+    RATE_LIMIT_DEFAULT_PER_MINUTE: int = 60
+    MAX_UPLOAD_SIZE_MB: int = 25
+
     # --- Voice / TTS ---
-    FISH_AUDIO_API_KEY: str = "sk-fish-_Z2EGgD0hUae0_2NGmCY6zIBxKnFywo5MycEn9RfFog"
-    FISH_AUDIO_VOICE_ID: str = "15d3dea7e1f143ed864def4fd8fd0dba"
+    FISH_AUDIO_API_KEY: str = ""
+    FISH_AUDIO_VOICE_ID: str = ""
     ELEVENLABS_API_KEY: str = ""
     ELEVENLABS_VOICE_ID: str = ""
     OPENAI_TTS_VOICE: str = "onyx"  # punchy, authoritative criminal defense lawyer voice
