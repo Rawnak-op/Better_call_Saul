@@ -3,7 +3,12 @@
  */
 export default function TypingIndicator() {
   return (
-    <div className="flex items-start gap-3 transition-opacity duration-300">
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label="Saul is analyzing your case"
+      className="flex items-start gap-3 transition-opacity duration-300 saul-message-enter"
+    >
       {/* Animated avatar with glowing pulsing ring */}
       <div className="flex-shrink-0 w-8 h-8 rounded-full overflow-hidden border border-gold/50 flex items-center justify-center mt-1 bg-dark shadow-sm saul-avatar-glow">
         <img src="/saul-avatar.jpg" alt="Saul" className="w-full h-full object-cover" />

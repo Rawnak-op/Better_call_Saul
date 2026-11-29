@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { GoogleOAuthProvider } from '@react-oauth/google';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { useChat } from './hooks/useChat';
+import { useAmbientCursorGlow, useInteractivePointerAllowed } from './hooks/usePointerEffects';
 import Sidebar from './components/Sidebar/Sidebar';
 import ChatWindow from './components/Chat/ChatWindow';
 import AuthModal from './components/Auth/AuthModal';
@@ -23,12 +24,43 @@ function AppContent() {
 
   const { isAuthModalOpen, setIsAuthModalOpen } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [backendStatus, setBackendStatus] = useState('connecting');
+  const appContainerRef = useRef(null);
+  const pointerAllowed = useInteractivePointerAllowed();
 
-  // Silently pre-warm the backend container the moment the user opens the page
+  useAmbientCursorGlow(appContainerRef, pointerAllowed);
+
+  // Silently pre-warm the backend container and verify /api/health on mount
   useEffect(() => {
     const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-    fetch(`${apiUrl}/`, { method: 'GET' }).catch(() => {});
+    let cancelled = false;
+
+    fetch(`${apiUrl}/api/health`, { method: 'GET' })
+      .then((res) => {
+        if (!cancelled) {
+          setBackendStatus(res.ok ? 'online' : 'degraded');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBackendStatus('offline');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  // Close mobile sidebar drawer on Escape
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [sidebarOpen]);
 
   const handleSelectPlaybook = (prompt) => {
     sendMessage(prompt);
@@ -36,11 +68,25 @@ function AppContent() {
   };
 
   return (
-    <div className="flex h-screen h-[100dvh] bg-dark text-slate-100 overflow-hidden">
+    <div
+      ref={appContainerRef}
+      className="relative flex h-screen h-[100dvh] bg-dark text-slate-100 overflow-hidden"
+    >
+      {/* ── Ambient Legal Grid & Cursor Glow (decorative) ────── */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 saul-legal-grid opacity-80 z-0"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 saul-ambient-glow z-0"
+      />
+
       {/* ── Mobile backdrop ──────────────────────────────────── */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 bg-black/60 z-20 md:hidden backdrop-blur-sm"
+          aria-hidden="true"
+          className="fixed inset-0 bg-black/65 z-20 md:hidden backdrop-blur-sm transition-opacity"
           onClick={() => setSidebarOpen(false)}
         />
       )}
@@ -48,7 +94,7 @@ function AppContent() {
       {/* ── Sidebar ──────────────────────────────────────────── */}
       <div
         className={`
-          fixed md:relative z-30 md:z-auto
+          fixed md:relative z-30 md:z-10
           w-80 h-full flex-shrink-0
           transform transition-transform duration-300 ease-in-out
           ${sidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}
@@ -71,7 +117,7 @@ function AppContent() {
       </div>
 
       {/* ── Main chat panel ───────────────────────────────────── */}
-      <main className="flex-1 flex flex-col min-w-0 h-full">
+      <main className="relative z-10 flex-1 flex flex-col min-w-0 h-full">
         {/* Chat window fills full height */}
         <div className="flex-1 min-h-0">
           <ChatWindow
@@ -80,15 +126,19 @@ function AppContent() {
             sendMessage={sendMessage}
             clearChat={startNewChat}
             onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
+            backendStatus={backendStatus}
           />
         </div>
       </main>
 
-      {/* Mobile sidebar close button (inside sidebar) */}
+      {/* Mobile sidebar close button */}
       {sidebarOpen && (
         <button
+          type="button"
           onClick={() => setSidebarOpen(false)}
-          className="fixed top-4 right-4 z-40 p-2 rounded-full bg-dark-card border border-white/10 text-slate-400 hover:text-gold md:hidden"
+          aria-label="Close navigation menu"
+          title="Close menu"
+          className="fixed top-4 right-4 z-40 p-2.5 rounded-full bg-dark-card/90 border border-gold/25 text-slate-300 hover:text-gold hover:border-gold/50 shadow-lg shadow-black/60 backdrop-blur-md transition-colors md:hidden"
         >
           <X className="w-4 h-4" />
         </button>
