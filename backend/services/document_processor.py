@@ -10,12 +10,6 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import (
-    BSHTMLLoader,
-    Docx2txtLoader,
-    PyPDFLoader,
-    TextLoader,
-)
 
 from config import settings
 
@@ -79,6 +73,8 @@ class DocumentProcessor:
 
     def _parse_pdf(self, file_path: Path) -> list[Document]:
         """Load a PDF file page-by-page using PyPDFLoader."""
+        from langchain_community.document_loaders import PyPDFLoader
+
         try:
             loader = PyPDFLoader(str(file_path))
             docs = loader.load()
@@ -93,6 +89,8 @@ class DocumentProcessor:
 
     def _parse_docx(self, file_path: Path) -> list[Document]:
         """Load a DOCX file using Docx2txtLoader."""
+        from langchain_community.document_loaders import Docx2txtLoader
+
         try:
             loader = Docx2txtLoader(str(file_path))
             docs = loader.load()
@@ -105,6 +103,8 @@ class DocumentProcessor:
 
     def _parse_txt(self, file_path: Path) -> list[Document]:
         """Load a plain-text file."""
+        from langchain_community.document_loaders import TextLoader
+
         try:
             loader = TextLoader(str(file_path), encoding="utf-8")
             docs = loader.load()
@@ -124,6 +124,8 @@ class DocumentProcessor:
 
     def _parse_html(self, file_path: Path) -> list[Document]:
         """Load an HTML file, stripping tags via BSHTMLLoader."""
+        from langchain_community.document_loaders import BSHTMLLoader
+
         try:
             loader = BSHTMLLoader(str(file_path), open_encoding="utf-8")
             docs = loader.load()

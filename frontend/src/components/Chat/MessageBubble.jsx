@@ -81,7 +81,7 @@ function SaulBubble({ message, onSpeak, isSpeakingThis, isLoadingThis }) {
           </div>
 
           {/* Voice Message Audio Player Action */}
-          {!message.error && message.content && (
+          {!message.error && !message.isStreaming && message.content && (
             <div className="mt-4 pt-3 border-t border-white/5 flex flex-wrap items-center justify-between gap-2">
               <MagneticButton
                 type="button"

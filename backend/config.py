@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     # --- OpenAI ---
     OPENAI_API_KEY: str
     OPENAI_MODEL: str = "gpt-4o"
+    OPENAI_MAX_TOKENS: int = 1200
     EMBEDDING_MODEL: str = "text-embedding-3-small"
 
     # --- RAG tuning ---

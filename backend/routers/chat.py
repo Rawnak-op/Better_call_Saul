@@ -1,6 +1,8 @@
 """Chat router — /api/chat and /api/health endpoints."""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -111,6 +113,42 @@ async def chat(
         ) from exc
 
 
+@router.post(
+    "/chat/stream",
+    summary="Stream a RAG-powered legal response via Server-Sent Events",
+)
+async def chat_stream(
+    payload: ChatRequest,
+    rag_service: RAGService = Depends(get_rag_service),
+) -> StreamingResponse:
+    """Stream tokens as they are generated so the client receives instant feedback."""
+    if not payload.messages:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="messages list cannot be empty",
+        )
+
+    async def _event_generator():
+        try:
+            async for event in rag_service.chat_stream(
+                messages=payload.messages, session_id=payload.session_id
+            ):
+                yield f"data: {json.dumps(event)}\n\n"
+        except Exception as exc:
+            logger.exception("Unexpected error in /api/chat/stream: %s", exc)
+            yield f"data: {json.dumps({'type': 'error', 'detail': 'An unexpected error occurred. Please try again.'})}\n\n"
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get(
     "/health",
     response_model=HealthResponse,
@@ -119,9 +157,9 @@ async def chat(
 async def health(
     vector_store: VectorStoreService = Depends(get_vector_store),
 ) -> HealthResponse:
-    """Return the health status of the API and ChromaDB."""
+    """Return the health status of the API and Pinecone."""
     try:
-        doc_count = vector_store.get_document_count()
+        doc_count = await asyncio.to_thread(vector_store.get_document_count)
         vector_db_status = "ok"
     except Exception as exc:
         logger.error("Vector store health check failed: %s", exc)
@@ -144,7 +182,7 @@ async def cache_stats(request: Request) -> dict:
     semantic_cache = getattr(request.app.state, "semantic_cache", None)
     if semantic_cache is None:
         return {"enabled": False}
-    return semantic_cache.get_stats()
+    return await asyncio.to_thread(semantic_cache.get_stats)
 
 
 @router.delete(

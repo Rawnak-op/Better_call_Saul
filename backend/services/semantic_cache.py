@@ -84,41 +84,39 @@ class SemanticCacheService:
     # Public API
     # ------------------------------------------------------------------
 
-    def lookup(
-        self, query: str
-    ) -> tuple[Optional[dict[str, Any]], Optional[list[float]]]:
-        """Check L1 memory cache, then L2 Pinecone semantic cache.
-
-        Returns:
-            (cache_hit_dict_or_None, computed_query_embedding_or_None)
-            Returning the computed embedding on a cache miss lets the RAG pipeline
-            reuse it directly for statutory retrieval without a second embedding call.
-        """
+    def lookup_l1(self, query: str) -> Optional[dict[str, Any]]:
+        """Check only the L1 in-memory LRU cache (0ms, no network calls)."""
         if not settings.SEMANTIC_CACHE_ENABLED or not query.strip():
-            return None, None
+            return None
 
         norm_query = self._normalize_query(query)
-
-        # --- L1: In-memory exact match ---
         entry = self._memory_cache.get(norm_query)
-        if entry is not None:
-            if not self._is_expired(entry["created_at"]):
-                self._memory_cache.move_to_end(norm_query)
-                self._hits_l1 += 1
-                logger.info("Semantic cache L1 HIT for query: '%s'", norm_query[:60])
-                return {
-                    "answer": entry["answer"],
-                    "sources": entry["sources"],
-                    "cache_score": 1.0,
-                    "tier": "memory",
-                }, None
-            else:
-                del self._memory_cache[norm_query]
+        if entry is None:
+            return None
 
-        # --- L2: Pinecone semantic similarity lookup ---
-        embedding: Optional[list[float]] = None
+        if not self._is_expired(entry["created_at"]):
+            self._memory_cache.move_to_end(norm_query)
+            self._hits_l1 += 1
+            logger.info("Semantic cache L1 HIT for query: '%s'", norm_query[:60])
+            return {
+                "answer": entry["answer"],
+                "sources": entry["sources"],
+                "cache_score": 1.0,
+                "tier": "memory",
+            }
+
+        del self._memory_cache[norm_query]
+        return None
+
+    def lookup_l2(
+        self, query: str, embedding: list[float]
+    ) -> Optional[dict[str, Any]]:
+        """Check L2 Pinecone semantic cache using a pre-computed embedding."""
+        if not settings.SEMANTIC_CACHE_ENABLED or not query.strip():
+            return None
+
+        norm_query = self._normalize_query(query)
         try:
-            embedding = self._vector_store.embed_query(query)
             resp = self._index.query(
                 vector=embedding,
                 top_k=1,
@@ -149,34 +147,70 @@ class SemanticCacheService:
                             "sources": sources,
                             "cache_score": round(score, 4),
                             "tier": "pinecone",
-                        }, embedding
+                        }
         except Exception as exc:
             logger.warning("Semantic cache L2 lookup failed (continuing without cache): %s", exc)
 
         self._misses += 1
-        return None, embedding
+        return None
 
-    def store(
+    def lookup(
+        self, query: str
+    ) -> tuple[Optional[dict[str, Any]], Optional[list[float]]]:
+        """Check L1 memory cache, then L2 Pinecone semantic cache.
+
+        Returns:
+            (cache_hit_dict_or_None, computed_query_embedding_or_None)
+            Returning the computed embedding on a cache miss lets the RAG pipeline
+            reuse it directly for statutory retrieval without a second embedding call.
+        """
+        if not settings.SEMANTIC_CACHE_ENABLED or not query.strip():
+            return None, None
+
+        l1_hit = self.lookup_l1(query)
+        if l1_hit is not None:
+            return l1_hit, None
+
+        embedding: Optional[list[float]] = None
+        try:
+            embedding = self._vector_store.embed_query(query)
+        except Exception as exc:
+            logger.warning("Semantic cache embedding failed (continuing without cache): %s", exc)
+            self._misses += 1
+            return None, None
+
+        l2_hit = self.lookup_l2(query, embedding)
+        return l2_hit, embedding
+
+    def store_l1(
+        self, query: str, answer: str, sources: list[SourceDocument]
+    ) -> float:
+        """Store a query-response pair in L1 memory immediately and return timestamp."""
+        now = time.time()
+        if settings.SEMANTIC_CACHE_ENABLED and query.strip() and answer.strip():
+            norm_query = self._normalize_query(query)
+            self._put_memory(norm_query, answer, sources, now)
+        return now
+
+    def store_l2(
         self,
         query: str,
         answer: str,
         sources: list[SourceDocument],
         embedding: Optional[list[float]] = None,
+        created_at: Optional[float] = None,
     ) -> None:
-        """Persist a query-response pair in both L1 and L2 semantic caches."""
+        """Persist a query-response pair in the L2 Pinecone semantic cache."""
         if not settings.SEMANTIC_CACHE_ENABLED or not query.strip() or not answer.strip():
             return
-
-        norm_query = self._normalize_query(query)
-        now = time.time()
-
-        # Store in L1
-        self._put_memory(norm_query, answer, sources, now)
 
         # Guard Pinecone 40KB metadata limit
         if len(answer.encode("utf-8")) > MAX_PINECONE_ANSWER_BYTES:
             logger.info("Skipping Pinecone cache upsert: answer exceeds metadata size guard.")
             return
+
+        norm_query = self._normalize_query(query)
+        now = created_at if created_at is not None else time.time()
 
         try:
             vec = embedding or self._vector_store.embed_query(query)
@@ -204,6 +238,20 @@ class SemanticCacheService:
             logger.info("Stored response in semantic cache for query: '%s'", norm_query[:60])
         except Exception as exc:
             logger.warning("Failed to store entry in Pinecone semantic cache: %s", exc)
+
+    def store(
+        self,
+        query: str,
+        answer: str,
+        sources: list[SourceDocument],
+        embedding: Optional[list[float]] = None,
+    ) -> None:
+        """Persist a query-response pair in both L1 and L2 semantic caches."""
+        if not settings.SEMANTIC_CACHE_ENABLED or not query.strip() or not answer.strip():
+            return
+
+        now = self.store_l1(query, answer, sources)
+        self.store_l2(query, answer, sources, embedding=embedding, created_at=now)
 
     def clear(self) -> bool:
         """Invalidate all entries in both L1 memory and L2 Pinecone namespace."""

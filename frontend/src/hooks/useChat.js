@@ -38,6 +38,13 @@ export function useChat() {
   });
   const [messages, setMessages] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const abortControllerRef = useRef(null);
+  const activeSessionIdRef = useRef(activeSessionId);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
 
   // Sync activeSessionId with localStorage
   useEffect(() => {
@@ -94,10 +101,15 @@ export function useChat() {
    * Start a brand new conversation session.
    */
   const startNewChat = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
     const newId = uuidv4();
     setActiveSessionId(newId);
     setMessages([]);
     setIsLoading(false);
+    setIsStreaming(false);
   }, []);
 
   /**
@@ -105,8 +117,13 @@ export function useChat() {
    */
   const switchSession = useCallback((sessionId) => {
     if (sessionId === activeSessionId) return;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
     setActiveSessionId(sessionId);
     setIsLoading(false);
+    setIsStreaming(false);
   }, [activeSessionId]);
 
   /**
@@ -132,8 +149,9 @@ export function useChat() {
    */
   const sendMessage = useCallback(
     async (content, image = null) => {
-      if ((!content.trim() && !image) || isLoading) return;
+      if ((!content.trim() && !image) || isLoading || isStreaming) return;
 
+      const targetSessionId = activeSessionId;
       const userMessage = {
         id: uuidv4(),
         role: 'user',
@@ -147,7 +165,15 @@ export function useChat() {
       const updatedMessages = [...messages, userMessage];
       setMessages(updatedMessages);
       setIsLoading(true);
-      persistSessionMessages(updatedMessages, activeSessionId);
+      setIsStreaming(false);
+      persistSessionMessages(updatedMessages, targetSessionId);
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const assistantId = uuidv4();
+      let streamedContent = '';
+      let streamStarted = false;
+      let donePayload = null;
 
       try {
         // Build the history payload for the API
@@ -159,44 +185,91 @@ export function useChat() {
             image: image || undefined,
           }));
 
-        const data = await api.chat(history, activeSessionId);
+        await api.chatStream(history, targetSessionId, {
+          signal: controller.signal,
+          onToken: (token) => {
+            if (activeSessionIdRef.current !== targetSessionId) return;
+            streamedContent += token;
+            if (!streamStarted) {
+              streamStarted = true;
+              setIsLoading(false);
+              setIsStreaming(true);
+              const streamingMsg = {
+                id: assistantId,
+                role: 'assistant',
+                content: streamedContent,
+                sources: [],
+                cached: false,
+                cacheScore: null,
+                isStreaming: true,
+                timestamp: new Date(),
+                error: false,
+              };
+              setMessages([...updatedMessages, streamingMsg]);
+            } else {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId ? { ...m, content: streamedContent } : m
+                )
+              );
+            }
+          },
+          onDone: (evt) => {
+            donePayload = evt;
+          },
+        });
+
+        if (activeSessionIdRef.current !== targetSessionId) return;
+
+        const finalContent =
+          (donePayload && donePayload.answer) ||
+          streamedContent ||
+          'I could not generate a response.';
 
         const assistantMessage = {
-          id: uuidv4(),
+          id: assistantId,
           role: 'assistant',
-          content: data.answer || data.content || 'I could not generate a response.',
-          sources: data.sources || [],
-          cached: Boolean(data.cached),
-          cacheScore: data.cache_score ?? null,
+          content: finalContent,
+          sources: (donePayload && donePayload.sources) || [],
+          cached: Boolean(donePayload && donePayload.cached),
+          cacheScore: donePayload?.cache_score ?? null,
+          isStreaming: false,
           timestamp: new Date(),
           error: false,
         };
 
         const finalMessages = [...updatedMessages, assistantMessage];
         setMessages(finalMessages);
-        persistSessionMessages(finalMessages, activeSessionId);
+        persistSessionMessages(finalMessages, targetSessionId);
       } catch (err) {
+        if (err?.name === 'AbortError') return;
         const errorMessage = {
           id: uuidv4(),
           role: 'assistant',
           content: `⚠️ **Connection error:** ${err.message}\n\nPlease ensure the Saul backend is running at the configured API URL.`,
           sources: [],
+          isStreaming: false,
           timestamp: new Date(),
           error: true,
         };
         const errorMessages = [...updatedMessages, errorMessage];
         setMessages(errorMessages);
-        persistSessionMessages(errorMessages, activeSessionId);
+        persistSessionMessages(errorMessages, targetSessionId);
       } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
         setIsLoading(false);
+        setIsStreaming(false);
       }
     },
-    [messages, isLoading, activeSessionId, persistSessionMessages]
+    [messages, isLoading, isStreaming, activeSessionId, persistSessionMessages]
   );
 
   return {
     messages,
     isLoading,
+    isStreaming,
     sessionId: activeSessionId,
     sessions,
     sendMessage,

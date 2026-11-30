@@ -1,6 +1,8 @@
 """Automated backend tests for security, semantic caching, and RAG continuity."""
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import sys
 import time
@@ -169,6 +171,62 @@ class TestRAGCacheIntegration(unittest.IsolatedAsyncioTestCase):
         await rag.chat([ChatMessage(role="user", content="Check this FIR", image="data:image/png;base64,abc")])
         mock_cache.lookup.assert_not_called()
 
+    async def test_turn1_parallel_lookup_and_streaming(self) -> None:
+        mock_index = MagicMock()
+        mock_index.query.return_value = SimpleNamespace(matches=[])
+
+        mock_doc = SimpleNamespace(
+            page_content="Section 41A CrPC requires notice before arrest.",
+            metadata={"source": "CrPC.pdf", "page": 41},
+        )
+        mock_vs = MagicMock()
+        mock_vs._index = mock_index
+        mock_vs.embed_query.return_value = [0.2] * 8
+        mock_vs.similarity_search_by_vector.return_value = [(mock_doc, 0.88)]
+
+        cache = SemanticCacheService(vector_store=mock_vs)
+        rag = RAGService(vector_store=mock_vs, semantic_cache=cache)
+
+        async def _fake_astream(_messages):
+            for part in ["Listen ", "chief, ", "Section 41A applies."]:
+                yield SimpleNamespace(content=part)
+
+        rag._llm = MagicMock()
+        rag._llm.astream = _fake_astream
+
+        events = []
+        async for evt in rag.chat_stream(
+            [ChatMessage(role="user", content="Police called me without FIR")]
+        ):
+            events.append(evt)
+
+        tokens = [e["content"] for e in events if e["type"] == "token"]
+        self.assertEqual("".join(tokens), "Listen chief, Section 41A applies.")
+        done_evt = events[-1]
+        self.assertEqual(done_evt["type"], "done")
+        self.assertFalse(done_evt["cached"])
+        self.assertEqual(len(done_evt["sources"]), 1)
+
+        # Let background L2 upsert task settle and verify L1 is already hot
+        if rag._background_tasks:
+            await asyncio.gather(*list(rag._background_tasks), return_exceptions=True)
+
+        l1_hit = cache.lookup_l1("Police called me without FIR")
+        self.assertIsNotNone(l1_hit)
+        self.assertEqual(l1_hit["answer"], "Listen chief, Section 41A applies.")
+
+        # Second call hits L1 immediately in chat_stream without calling LLM again
+        cached_events = [
+            evt
+            async for evt in rag.chat_stream(
+                [ChatMessage(role="user", content="police called me without fir")]
+            )
+        ]
+        self.assertEqual(len(cached_events), 1)
+        self.assertEqual(cached_events[0]["type"], "done")
+        self.assertTrue(cached_events[0]["cached"])
+        self.assertEqual(cached_events[0]["answer"], "Listen chief, Section 41A applies.")
+
 
 class TestFastAPISecurityIntegration(unittest.TestCase):
     """Verify HTTP security headers and admin route protection on FastAPI app."""
@@ -185,7 +243,21 @@ class TestFastAPISecurityIntegration(unittest.TestCase):
         app.state.vector_store = mock_vs
         app.state.document_processor = MagicMock()
         app.state.semantic_cache = MagicMock()
-        app.state.rag_service = MagicMock()
+        mock_rag = MagicMock()
+
+        async def _fake_chat_stream(**_kwargs):
+            yield {"type": "token", "content": "Better "}
+            yield {"type": "token", "content": "Call Saul!"}
+            yield {
+                "type": "done",
+                "sources": [],
+                "session_id": "sess-1",
+                "cached": False,
+                "cache_score": None,
+            }
+
+        mock_rag.chat_stream = _fake_chat_stream
+        app.state.rag_service = mock_rag
         app.state.tts_service = MagicMock()
 
         self.client = TestClient(app)
@@ -212,6 +284,23 @@ class TestFastAPISecurityIntegration(unittest.TestCase):
             # Unauthenticated DELETE /api/documents/ipc.pdf -> 401
             unauth_doc = self.client.delete("/api/documents/ipc.pdf")
             self.assertEqual(unauth_doc.status_code, 401)
+
+    def test_chat_stream_sse_endpoint(self) -> None:
+        resp = self.client.post(
+            "/api/chat/stream",
+            json={"messages": [{"role": "user", "content": "What is Section 41A?"}]},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/event-stream", resp.headers.get("content-type", ""))
+        self.assertEqual(resp.headers.get("X-Accel-Buffering"), "no")
+
+        frames = [
+            json.loads(line.removeprefix("data:").strip())
+            for line in resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        self.assertEqual([f["type"] for f in frames], ["token", "token", "done"])
+        self.assertEqual(frames[0]["content"] + frames[1]["content"], "Better Call Saul!")
 
 
 if __name__ == "__main__":

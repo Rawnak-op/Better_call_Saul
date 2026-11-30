@@ -14,6 +14,7 @@ function AppContent() {
   const {
     messages,
     isLoading,
+    isStreaming,
     sessionId,
     sessions,
     sendMessage,
@@ -34,21 +35,39 @@ function AppContent() {
   useEffect(() => {
     const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
     let cancelled = false;
+    let retryTimer = null;
+    let attempts = 0;
 
-    fetch(`${apiUrl}/api/health`, { method: 'GET' })
-      .then((res) => {
-        if (!cancelled) {
-          setBackendStatus(res.ok ? 'online' : 'degraded');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setBackendStatus('offline');
-        }
-      });
+    const pingHealth = () => {
+      attempts += 1;
+      fetch(`${apiUrl}/api/health`, { method: 'GET' })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.ok) {
+            setBackendStatus('online');
+          } else if (attempts < 3) {
+            setBackendStatus('connecting');
+            retryTimer = setTimeout(pingHealth, 4000);
+          } else {
+            setBackendStatus('degraded');
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (attempts < 3) {
+            setBackendStatus('connecting');
+            retryTimer = setTimeout(pingHealth, 4000);
+          } else {
+            setBackendStatus('offline');
+          }
+        });
+    };
+
+    pingHealth();
 
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, []);
 
@@ -123,6 +142,7 @@ function AppContent() {
           <ChatWindow
             messages={messages}
             isLoading={isLoading}
+            isStreaming={isStreaming}
             sendMessage={sendMessage}
             clearChat={startNewChat}
             onToggleSidebar={() => setSidebarOpen((prev) => !prev)}

@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from typing import Optional
+from typing import Any, AsyncGenerator, Optional
 
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -89,9 +89,11 @@ class RAGService:
     ) -> None:
         self._vector_store = vector_store
         self._semantic_cache = semantic_cache
+        self._background_tasks: set[asyncio.Task] = set()
         self._llm = ChatOpenAI(
             model=settings.OPENAI_MODEL,
             temperature=0.5,
+            max_tokens=settings.OPENAI_MAX_TOKENS,
             openai_api_key=settings.OPENAI_API_KEY,
         )
         logger.info(
@@ -105,32 +107,80 @@ class RAGService:
     # Public API
     # ------------------------------------------------------------------
 
-    async def chat(
-        self, messages: list[ChatMessage], session_id: Optional[str] = None
-    ) -> ChatResponse:
-        """Generate an answer using RAG.
+    async def warmup(self) -> None:
+        """Pre-warm Pinecone and OpenAI TLS/HTTP connections in the background."""
+        async def _warm_pinecone() -> None:
+            try:
+                await asyncio.to_thread(self._vector_store.get_document_count)
+            except Exception as exc:
+                logger.debug("Pinecone warmup skipped/failed: %s", exc)
 
-        Steps:
-          1. Extract the latest user message and check conversational context.
-          2. Formulate context-aware retrieval query across recent turns.
-          3. Retrieve similar statutory chunks from Pinecone.
-          4. If fresh query below threshold with no prior context, return dynamic Saul refusal/greeting.
-          5. If active consultation, retain full conversation history and continue legal advisory/cross-examination.
-          6. Send system prompt + context + full conversation history to OpenAI.
-          7. Return the answer along with source citations.
-        """
-        session_id = session_id or str(uuid.uuid4())
+        async def _warm_openai() -> None:
+            try:
+                async_client = getattr(self._llm, "root_async_client", None)
+                if async_client is not None and hasattr(async_client, "models"):
+                    await async_client.models.retrieve(settings.OPENAI_MODEL)
+            except Exception as exc:
+                logger.debug("OpenAI async client warmup skipped/failed: %s", exc)
 
-        # 1. Extract the latest user message
-        user_message = self._extract_latest_user_message(messages)
-        if not user_message:
-            return ChatResponse(
-                answer="I didn't receive a question. Please try again.",
-                sources=[],
-                session_id=session_id,
+        await asyncio.gather(_warm_pinecone(), _warm_openai(), return_exceptions=True)
+        logger.info("Background connection warmup completed.")
+
+    async def _store_cache_entry(
+        self,
+        user_message: str,
+        answer: str,
+        source_documents: list[SourceDocument],
+        query_embedding: Optional[list[float]],
+    ) -> None:
+        """Persist response to L1 immediately and offload L2 Pinecone upsert."""
+        if not self._semantic_cache or not answer.strip():
+            return
+
+        if isinstance(self._semantic_cache, SemanticCacheService):
+            created_at = self._semantic_cache.store_l1(
+                user_message, answer, source_documents
             )
 
-        # 2. Check conversation history depth & multimodal attachments
+            async def _bg_l2_upsert() -> None:
+                try:
+                    await asyncio.to_thread(
+                        self._semantic_cache.store_l2,
+                        user_message,
+                        answer,
+                        source_documents,
+                        query_embedding,
+                        created_at,
+                    )
+                except Exception as exc:
+                    logger.warning("Background L2 semantic cache upsert failed: %s", exc)
+
+            task = asyncio.create_task(_bg_l2_upsert())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        else:
+            await asyncio.to_thread(
+                self._semantic_cache.store,
+                user_message,
+                answer,
+                source_documents,
+                query_embedding,
+            )
+
+    async def _prepare_turn(
+        self, messages: list[ChatMessage], session_id: str
+    ) -> dict[str, Any]:
+        """Run cache lookup, query embedding, Pinecone retrieval, and prompt setup."""
+        user_message = self._extract_latest_user_message(messages)
+        if not user_message:
+            return {
+                "early_response": ChatResponse(
+                    answer="I didn't receive a question. Please try again.",
+                    sources=[],
+                    session_id=session_id,
+                )
+            }
+
         user_messages = [m for m in messages if m.role == "user" and m.content]
         is_follow_up = len(user_messages) > 1
         has_images = any(m.image for m in messages)
@@ -145,50 +195,100 @@ class RAGService:
         )
 
         query_embedding: Optional[list[float]] = None
-        if can_use_cache:
-            cache_hit, query_embedding = await asyncio.to_thread(
-                self._semantic_cache.lookup, user_message
-            )
-            if cache_hit is not None:
-                return ChatResponse(
-                    answer=cache_hit["answer"],
-                    sources=cache_hit["sources"],
-                    session_id=session_id,
-                    cached=True,
-                    cache_score=cache_hit["cache_score"],
+        retrieved: list[tuple] = []
+
+        if can_use_cache and isinstance(self._semantic_cache, SemanticCacheService):
+            # L1 in-memory check (0ms, zero API calls)
+            l1_hit = self._semantic_cache.lookup_l1(user_message)
+            if l1_hit is not None:
+                return {
+                    "early_response": ChatResponse(
+                        answer=l1_hit["answer"],
+                        sources=l1_hit["sources"],
+                        session_id=session_id,
+                        cached=True,
+                        cache_score=l1_hit["cache_score"],
+                    )
+                }
+
+            # Single embedding call, then L2 cache & statutory search in parallel
+            try:
+                query_embedding = await asyncio.to_thread(
+                    self._vector_store.embed_query, user_message
+                )
+            except Exception as exc:
+                logger.warning("Query embedding failed (falling back to search): %s", exc)
+                query_embedding = None
+
+            if query_embedding is not None:
+                cache_hit, retrieved = await asyncio.gather(
+                    asyncio.to_thread(
+                        self._semantic_cache.lookup_l2, user_message, query_embedding
+                    ),
+                    asyncio.to_thread(
+                        self._vector_store.similarity_search_by_vector,
+                        query_embedding,
+                        settings.MAX_RETRIEVAL_DOCS,
+                    ),
+                )
+                if cache_hit is not None:
+                    return {
+                        "early_response": ChatResponse(
+                            answer=cache_hit["answer"],
+                            sources=cache_hit["sources"],
+                            session_id=session_id,
+                            cached=True,
+                            cache_score=cache_hit["cache_score"],
+                        )
+                    }
+            else:
+                retrieved = await asyncio.to_thread(
+                    self._vector_store.similarity_search,
+                    user_message,
+                    settings.MAX_RETRIEVAL_DOCS,
+                )
+        else:
+            if can_use_cache:
+                cache_hit, query_embedding = await asyncio.to_thread(
+                    self._semantic_cache.lookup, user_message
+                )
+                if cache_hit is not None:
+                    return {
+                        "early_response": ChatResponse(
+                            answer=cache_hit["answer"],
+                            sources=cache_hit["sources"],
+                            session_id=session_id,
+                            cached=True,
+                            cache_score=cache_hit["cache_score"],
+                        )
+                    }
+
+            if is_follow_up:
+                search_query = " ".join(
+                    [m.content for m in user_messages[-2:] if m.content]
+                ).strip()
+            else:
+                search_query = user_message
+
+            if query_embedding is not None and not is_follow_up:
+                retrieved = await asyncio.to_thread(
+                    self._vector_store.similarity_search_by_vector,
+                    query_embedding,
+                    settings.MAX_RETRIEVAL_DOCS,
+                )
+            else:
+                retrieved = await asyncio.to_thread(
+                    self._vector_store.similarity_search,
+                    search_query,
+                    settings.MAX_RETRIEVAL_DOCS,
                 )
 
-        # Formulate search query for retrieval:
-        # In multi-turn consultations, combine the recent user context so short follow-ups
-        # (e.g. "what details do you want", "it was 10 grams", "can they arrest me?")
-        # properly match statutory provisions from the active case topic.
-        if is_follow_up:
-            search_query = " ".join([m.content for m in user_messages[-2:] if m.content]).strip()
-        else:
-            search_query = user_message
-
-        # 3. Similarity search (reuse cached-lookup embedding if available to save an API call)
-        if query_embedding is not None and not is_follow_up:
-            retrieved = await asyncio.to_thread(
-                self._vector_store.similarity_search_by_vector,
-                query_embedding,
-                settings.MAX_RETRIEVAL_DOCS,
-            )
-        else:
-            retrieved = await asyncio.to_thread(
-                self._vector_store.similarity_search,
-                search_query,
-                settings.MAX_RETRIEVAL_DOCS,
-            )
-
-        # 3b. Cosine Similarity Threshold Check
-        valid_chunks = [item for item in retrieved if item[1] >= settings.SIMILARITY_THRESHOLD]
+        valid_chunks = [
+            item for item in retrieved if item[1] >= settings.SIMILARITY_THRESHOLD
+        ]
 
         # Cold Greeting or Single-Turn Off-Topic Refusal:
-        # ONLY trigger the isolated greeting/refusal prompt when:
-        # 1. This is a brand-new conversation (first user message), AND
-        # 2. No valid statutory chunks matched in the knowledge base.
-        # Follow-up turns in an active consultation must NEVER be reset into a cold greeting!
+        # ONLY trigger when Turn 1 has no valid statutory chunks.
         if not valid_chunks and not is_follow_up:
             logger.info(
                 "Fresh query below similarity threshold (%.2f). Generating dynamic Saul Goodman refusal/greeting.",
@@ -216,8 +316,64 @@ class RAGService:
                 )),
                 HumanMessage(content=user_message),
             ]
+            return {
+                "early_response": None,
+                "lc_messages": out_of_domain_prompt,
+                "source_documents": [],
+                "valid_chunks": [],
+                "is_out_of_domain": True,
+                "can_use_cache": can_use_cache,
+                "user_message": user_message,
+                "query_embedding": query_embedding,
+            }
+
+        chunks_to_use = (
+            valid_chunks
+            if valid_chunks
+            else [item for item in retrieved if item[1] >= 0.50]
+        )
+        context_block, source_documents = self._build_context(chunks_to_use)
+        lc_messages = self._build_lc_messages(messages, context_block)
+
+        return {
+            "early_response": None,
+            "lc_messages": lc_messages,
+            "source_documents": source_documents,
+            "valid_chunks": valid_chunks,
+            "is_out_of_domain": False,
+            "can_use_cache": can_use_cache,
+            "user_message": user_message,
+            "query_embedding": query_embedding,
+        }
+
+    async def chat(
+        self, messages: list[ChatMessage], session_id: Optional[str] = None
+    ) -> ChatResponse:
+        """Generate an answer using RAG."""
+        session_id = session_id or str(uuid.uuid4())
+        prepared = await self._prepare_turn(messages, session_id)
+
+        early_response = prepared.get("early_response")
+        if early_response is not None:
+            return early_response
+
+        lc_messages = prepared["lc_messages"]
+        source_documents = prepared["source_documents"]
+        valid_chunks = prepared["valid_chunks"]
+        is_out_of_domain = prepared["is_out_of_domain"]
+        can_use_cache = prepared["can_use_cache"]
+        user_message = prepared["user_message"]
+        query_embedding = prepared["query_embedding"]
+
+        llm = (
+            self._llm.bind(max_tokens=220)
+            if (is_out_of_domain and isinstance(self._llm, ChatOpenAI))
+            else self._llm
+        )
+
+        if is_out_of_domain:
             try:
-                refusal_resp = await self._llm.ainvoke(out_of_domain_prompt)
+                refusal_resp = await llm.ainvoke(lc_messages)
                 answer = refusal_resp.content
             except Exception as exc:
                 logger.error("Dynamic refusal LLM call failed: %s", exc)
@@ -226,37 +382,22 @@ class RAGService:
                     "not your everyday search engine. Unless you've got an FIR or the cops knocking at your door, "
                     "that is way outside my courtroom jurisdiction. What's your actual legal situation?"
                 )
-
             return ChatResponse(
                 answer=answer,
                 sources=[],
                 session_id=session_id,
             )
 
-        # 4. Build context string and source list
-        # In follow-up conversations, if valid_chunks has items, use them; otherwise, use any retrieved chunks >= 0.50
-        chunks_to_use = valid_chunks if valid_chunks else [item for item in retrieved if item[1] >= 0.50]
-        context_block, source_documents = self._build_context(chunks_to_use)
-
-        # 5. Construct the LangChain message list with full conversation history
-        lc_messages = self._build_lc_messages(messages, context_block)
-
-        # 6. Call the LLM
         try:
-            response = await self._llm.ainvoke(lc_messages)
+            response = await llm.ainvoke(lc_messages)
             answer = response.content
         except Exception as exc:
             logger.error("LLM call failed: %s", exc)
             raise RuntimeError(f"LLM call failed: {exc}") from exc
 
-        # 7. Store standalone legal responses in semantic cache
         if can_use_cache and valid_chunks:
-            await asyncio.to_thread(
-                self._semantic_cache.store,
-                user_message,
-                answer,
-                source_documents,
-                query_embedding,
+            await self._store_cache_entry(
+                user_message, answer, source_documents, query_embedding
             )
 
         return ChatResponse(
@@ -265,6 +406,87 @@ class RAGService:
             session_id=session_id,
             cached=False,
         )
+
+    async def chat_stream(
+        self, messages: list[ChatMessage], session_id: Optional[str] = None
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Stream RAG response events ('token', 'done', or 'error') as tokens arrive."""
+        session_id = session_id or str(uuid.uuid4())
+        prepared = await self._prepare_turn(messages, session_id)
+
+        early_response: Optional[ChatResponse] = prepared.get("early_response")
+        if early_response is not None:
+            yield {
+                "type": "done",
+                "answer": early_response.answer,
+                "sources": [src.model_dump() for src in early_response.sources],
+                "session_id": early_response.session_id,
+                "cached": early_response.cached,
+                "cache_score": early_response.cache_score,
+            }
+            return
+
+        lc_messages = prepared["lc_messages"]
+        source_documents = prepared["source_documents"]
+        valid_chunks = prepared["valid_chunks"]
+        is_out_of_domain = prepared["is_out_of_domain"]
+        can_use_cache = prepared["can_use_cache"]
+        user_message = prepared["user_message"]
+        query_embedding = prepared["query_embedding"]
+
+        llm = (
+            self._llm.bind(max_tokens=220)
+            if (is_out_of_domain and isinstance(self._llm, ChatOpenAI))
+            else self._llm
+        )
+
+        answer_parts: list[str] = []
+        try:
+            async for chunk in llm.astream(lc_messages):
+                content = getattr(chunk, "content", "")
+                if isinstance(content, list):
+                    text = "".join(
+                        part.get("text", "") if isinstance(part, dict) else str(part)
+                        for part in content
+                    )
+                else:
+                    text = content or ""
+                if text:
+                    answer_parts.append(text)
+                    yield {"type": "token", "content": text}
+        except Exception as exc:
+            logger.error("Streaming LLM call failed: %s", exc)
+            if is_out_of_domain and not answer_parts:
+                fallback = (
+                    "Whoa there, chief! Hold the phone. I'm Saul Goodman — criminal defense attorney, "
+                    "not your everyday search engine. Unless you've got an FIR or the cops knocking at your door, "
+                    "that is way outside my courtroom jurisdiction. What's your actual legal situation?"
+                )
+                yield {"type": "token", "content": fallback}
+                yield {
+                    "type": "done",
+                    "sources": [],
+                    "session_id": session_id,
+                    "cached": False,
+                    "cache_score": None,
+                }
+                return
+            yield {"type": "error", "detail": f"Failed to generate response: {exc}"}
+            return
+
+        full_answer = "".join(answer_parts)
+        if not is_out_of_domain and can_use_cache and valid_chunks and full_answer:
+            await self._store_cache_entry(
+                user_message, full_answer, source_documents, query_embedding
+            )
+
+        yield {
+            "type": "done",
+            "sources": [src.model_dump() for src in source_documents],
+            "session_id": session_id,
+            "cached": False,
+            "cache_score": None,
+        }
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -342,7 +564,8 @@ class RAGService:
             "1. Ground your counsel firmly in the retrieved legal context above, citing specific sections, articles, and acts.\n"
             "2. YOU ARE THEIR ACTUAL CRIMINAL DEFENSE LAWYER. NEVER tell the client to 'consult an actual lawyer' or 'get a real lawyer' — YOU are their attorney.\n"
             "3. Act as a strategic legal counsel advising a client: analyze statutory liability, classifications, procedural trajectory, and defense maneuvers.\n"
-            "4. Do NOT lecture morally, scold, or offer relationship advice. Focus exclusively on the law, liabilities, evidence, and winning the case."
+            "4. Do NOT lecture morally, scold, or offer relationship advice. Focus exclusively on the law, liabilities, evidence, and winning the case.\n"
+            "5. Keep your counsel punchy, structured, and high-signal — deliver maximum legal firepower without padding or repetition."
         )
 
         lc_msgs = [SystemMessage(content=system_content)]

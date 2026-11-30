@@ -53,6 +53,91 @@ export const api = {
   },
 
   /**
+   * Stream a chat response via Server-Sent Events (/api/chat/stream).
+   * Falls back to JSON response parsing if the server returns application/json.
+   * @param {Array<{role: string, content: string, image?: string}>} messages
+   * @param {string} sessionId
+   * @param {{ onToken?: (token: string) => void, onDone?: (data: any) => void, signal?: AbortSignal }} handlers
+   * @returns {Promise<any>}
+   */
+  chatStream: async (messages, sessionId, { onToken, onDone, signal } = {}) => {
+    const url = `${BASE_URL}/api/chat/stream`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ messages, session_id: sessionId }),
+      signal,
+    });
+
+    if (!response.ok) {
+      let errorMessage = `HTTP ${response.status}`;
+      try {
+        const errBody = await response.json();
+        errorMessage = errBody.detail || errBody.message || errorMessage;
+      } catch {
+        // ignore JSON parse errors
+      }
+      throw new Error(errorMessage);
+    }
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream') || !response.body) {
+      const data = await response.json();
+      if (onDone) onDone(data);
+      return data;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let accumulated = '';
+    let finalEvent = null;
+
+    const processFrame = (frame) => {
+      const lines = frame.split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const rawJson = line.slice(5).trim();
+        if (!rawJson) continue;
+        const evt = JSON.parse(rawJson);
+        if (evt.type === 'token' && evt.content) {
+          accumulated += evt.content;
+          if (onToken) onToken(evt.content);
+        } else if (evt.type === 'done') {
+          finalEvent = evt;
+          if (onDone) onDone(evt);
+        } else if (evt.type === 'error') {
+          throw new Error(evt.detail || 'Failed to generate response.');
+        }
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        if (frame.trim()) {
+          processFrame(frame);
+        }
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processFrame(buffer);
+    }
+
+    return finalEvent || { answer: accumulated, sources: [], session_id: sessionId, cached: false };
+  },
+
+  /**
    * Request neural speech audio from backend for Saul Goodman voice.
    * @param {string} text
    * @returns {Promise<Blob>}

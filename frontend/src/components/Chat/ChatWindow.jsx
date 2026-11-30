@@ -22,6 +22,7 @@ const MAX_TEXTAREA_HEIGHT = 160;
 export default function ChatWindow({
   messages,
   isLoading,
+  isStreaming = false,
   sendMessage,
   clearChat,
   onToggleSidebar,
@@ -49,8 +50,10 @@ export default function ChatWindow({
     const prefersReduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    messagesEndRef.current?.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth' });
-  }, [messages, isLoading]);
+    messagesEndRef.current?.scrollIntoView({
+      behavior: prefersReduced || isStreaming ? 'auto' : 'smooth',
+    });
+  }, [messages, isLoading, isStreaming]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -106,7 +109,7 @@ export default function ChatWindow({
 
   const handleSend = useCallback(() => {
     const trimmed = input.trim();
-    if ((!trimmed && !selectedImage) || isLoading) return;
+    if ((!trimmed && !selectedImage) || isLoading || isStreaming) return;
 
     if (isListening) {
       stopListening();
@@ -118,7 +121,7 @@ export default function ChatWindow({
     if (textareaRef.current) {
       textareaRef.current.style.height = `${MIN_TEXTAREA_HEIGHT}px`;
     }
-  }, [input, selectedImage, isLoading, sendMessage, isListening, stopListening]);
+  }, [input, selectedImage, isLoading, isStreaming, sendMessage, isListening, stopListening]);
 
   const handleToggleMic = () => {
     if (isListening) {
@@ -151,7 +154,8 @@ export default function ChatWindow({
   };
 
   const displayMessages = messages.length === 0 ? [WELCOME_MESSAGE] : messages;
-  const canSend = (input.trim().length > 0 || selectedImage) && !isLoading;
+  const isBusy = isLoading || isStreaming;
+  const canSend = (input.trim().length > 0 || selectedImage) && !isBusy;
 
   const statusDotClass =
     backendStatus === 'online'
@@ -389,7 +393,7 @@ export default function ChatWindow({
                 : "Ask Saul about your legal matter, speak via mic, or attach proof..."
             }
             rows={1}
-            disabled={isLoading}
+            disabled={isBusy}
             className="flex-1 bg-transparent text-sm text-slate-100 placeholder-slate-500 resize-none outline-none leading-relaxed disabled:opacity-50"
             style={{ minHeight: MIN_TEXTAREA_HEIGHT, maxHeight: MAX_TEXTAREA_HEIGHT }}
           />

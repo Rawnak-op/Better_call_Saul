@@ -5,6 +5,7 @@ Start the server:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -58,9 +59,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.rag_service = rag_service
     app.state.tts_service = tts_service
 
+    # Pre-warm Pinecone and OpenAI TLS connections without delaying port bind
+    warmup_task = asyncio.create_task(rag_service.warmup())
+
     logger.info("🚀 Saul Legal AI Assistant is ready.")
     yield
-    # Shutdown — nothing special needed for ChromaDB (it auto-persists)
+    if not warmup_task.done():
+        warmup_task.cancel()
+    # Shutdown — nothing special needed for Pinecone (it auto-persists)
     logger.info("Saul is shutting down.")
 
 
