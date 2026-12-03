@@ -25,7 +25,14 @@ function loadStoredSessions() {
  */
 function saveStoredSessions(sessions) {
   try {
-    localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
+    // Strip base64 image blobs before persisting to avoid localStorage 5MB quota exhaustion
+    const compact = sessions.map((session) => ({
+      ...session,
+      messages: Array.isArray(session.messages)
+        ? session.messages.map(({ image: _img, ...rest }) => rest)
+        : [],
+    }));
+    localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(compact));
   } catch (e) {
     console.warn('Failed to save sessions:', e);
   }
