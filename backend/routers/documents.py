@@ -36,6 +36,30 @@ def get_document_processor(request: Request) -> DocumentProcessor:
     return request.app.state.document_processor
 
 
+def _validate_file_signature(suffix: str, sample: bytes) -> bool:
+    """Verify real file content/magic bytes match the declared extension."""
+    if not sample:
+        return False
+    if suffix == ".pdf":
+        return sample.lstrip().startswith(b"%PDF-")
+    if suffix == ".docx":
+        return sample.startswith((b"PK\x03\x04", b"PK\x05\x06"))
+    if suffix in (".txt", ".html", ".htm"):
+        if b"\x00" in sample:
+            return False
+        if sample.startswith((b"MZ", b"\x7fELF", b"%PDF-", b"PK\x03\x04")):
+            return False
+        try:
+            sample.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                sample.decode("latin-1")
+            except UnicodeDecodeError:
+                return False
+        return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -80,8 +104,16 @@ async def upload_document(
 
     try:
         total_written = 0
+        checked_signature = False
         with dest_path.open("wb") as buffer:
             while chunk := await file.read(1024 * 1024):
+                if not checked_signature:
+                    checked_signature = True
+                    if not _validate_file_signature(suffix, chunk[:4096]):
+                        raise HTTPException(
+                            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                            detail=f"File contents do not match declared '{suffix}' format.",
+                        )
                 total_written += len(chunk)
                 if total_written > max_bytes:
                     raise HTTPException(
@@ -89,6 +121,11 @@ async def upload_document(
                         detail=f"File exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
                     )
                 buffer.write(chunk)
+        if not checked_signature:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is empty.",
+            )
         logger.info("Saved uploaded file: %s (%d bytes)", dest_path, total_written)
     except HTTPException:
         dest_path.unlink(missing_ok=True)

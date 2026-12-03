@@ -17,25 +17,33 @@ function formatTime(date) {
   }).format(date instanceof Date ? date : new Date(date));
 }
 
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+function isSafeImageUrl(url) {
+  return typeof url === 'string' && SAFE_IMAGE_DATA_URL_RE.test(url);
+}
+
 /**
  * UserBubble — right-aligned gold bubble for user messages.
  * Supports rendering attached evidence/photos.
  */
 function UserBubble({ message }) {
+  const safeImage = isSafeImageUrl(message.image) ? message.image : null;
+
   return (
     <div className="flex justify-end items-end gap-2 group saul-message-enter">
       <div className="max-w-[85%] md:max-w-[75%] flex flex-col items-end">
         <div className="bg-gradient-to-br from-gold-light via-gold to-gold-dark text-dark rounded-2xl rounded-br-sm px-4 py-3 shadow-lg shadow-gold/20 border border-gold-light/40 space-y-2 transition-shadow duration-200 hover:shadow-gold/30">
-          {message.image && (
+          {safeImage && (
             <button
               type="button"
-              onClick={() => window.open(message.image, '_blank')}
+              onClick={() => window.open(safeImage, '_blank', 'noopener,noreferrer')}
               aria-label="Open attached case evidence image in full size"
               title="Click to view full image"
               className="block rounded-xl overflow-hidden border border-black/15 bg-black/5 max-w-sm cursor-pointer focus:outline-none"
             >
               <img
-                src={message.image}
+                src={safeImage}
                 alt="Case Evidence / Proof"
                 className="max-h-60 w-auto object-contain hover:opacity-95 transition-opacity"
               />

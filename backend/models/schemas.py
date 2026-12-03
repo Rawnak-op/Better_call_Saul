@@ -1,9 +1,12 @@
 """Pydantic request/response schemas for the Saul legal chatbot API."""
 from __future__ import annotations
 
-from typing import Optional
+import re
+from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+_IMAGE_DATA_URL_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -13,19 +16,29 @@ from pydantic import BaseModel, Field
 class ChatMessage(BaseModel):
     """A single turn in the conversation."""
 
-    role: str = Field(..., description="'user' or 'assistant'")
-    content: str = Field(..., description="Text of the message")
-    image: Optional[str] = Field(default=None, description="Optional base64 encoded image data URL")
+    role: Literal["user", "assistant"] = Field(..., description="'user' or 'assistant'")
+    content: str = Field(..., max_length=12000, description="Text of the message")
+    image: Optional[str] = Field(default=None, max_length=10_000_000, description="Optional base64 encoded image data URL")
+
+    @field_validator("image")
+    @classmethod
+    def validate_image_data_url(cls, value: Optional[str]) -> Optional[str]:
+        """Allow only base64 image data URLs to prevent SSRF or javascript: URI injection."""
+        if value is None or value == "":
+            return None
+        if not _IMAGE_DATA_URL_RE.match(value):
+            raise ValueError("image must be a valid base64 data:image/* URL")
+        return value
 
 
 class ChatRequest(BaseModel):
     """Payload sent by the frontend to the /api/chat endpoint."""
 
     messages: list[ChatMessage] = Field(
-        ..., description="Full conversation history including the latest user message"
+        ..., max_length=40, description="Full conversation history including the latest user message"
     )
     session_id: Optional[str] = Field(
-        default=None, description="Optional client-supplied session identifier"
+        default=None, max_length=128, description="Optional client-supplied session identifier"
     )
 
 
